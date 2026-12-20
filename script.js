@@ -18,6 +18,9 @@ const SCHEDULE = [
   { id: "p12",    label: "12限目",     start: "22:00", end: "22:50", type: "study" }
 ];
 
+const DAY_START_SEC = 8 * 3600 + 30 * 60;  // 08:30
+const DAY_END_SEC   = 22 * 3600 + 50 * 60; // 22:50
+
 const CHIME_TIMES = new Set();
 SCHEDULE.forEach(item => {
   CHIME_TIMES.add(item.start);
@@ -30,6 +33,39 @@ const BG_IMAGES = {
   "night-on":  "img/夜・照明ON.jpg",
   "night-off": "img/夜・照明OFF.jpg"
 };
+
+// ==========================================
+// 2. 設定の保存・読み込み（localStorage）
+// ==========================================
+const STORAGE_KEY = "oni12_settings_v1";
+const DEFAULT_SETTINGS = {
+  clockMode: "both",           // "both" | "analog" | "digital"
+  showPeriodRemaining: true,   // 現在のコマの残り時間＆進捗バー
+  showTotalRemaining: true,    // 全日程終了（22:50）までの残り時間
+  isAmbientOn: false,
+  ambientUrl: "BGM/takibi.mp3",
+  ambientVolume: 0.4,
+  isBreakBgmEnabled: true,
+  breakVolume: 0.4
+};
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch (e) {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function saveSettings() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch (e) {}
+}
+
+const settings = loadSettings();
 
 let lastChimeMinuteKey = "";
 let currentBgKey = "";
@@ -45,14 +81,94 @@ function formatTwoDigits(n) {
   return String(n).padStart(2, "0");
 }
 
-function minutesToTimeStr(totalMin) {
-  const h = Math.floor(totalMin / 60);
-  const m = Math.round(totalMin % 60);
-  return `${formatTwoDigits(h)}:${formatTwoDigits(m)}`;
+function formatDurationHMS(totalSec) {
+  const clamped = Math.max(0, Math.floor(totalSec));
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = clamped % 60;
+  if (h > 0) {
+    return `${h}時間${formatTwoDigits(m)}分${formatTwoDigits(s)}秒`;
+  }
+  return `${m}分${formatTwoDigits(s)}秒`;
 }
 
 // ==========================================
-// 2. 音響エンジン共通コンテキスト（環境音 & 休憩BGM）
+// 3. ハンバーガーメニュー開閉制御
+// ==========================================
+const menuOpenBtn = document.getElementById("menu-open-btn");
+const menuCloseBtn = document.getElementById("menu-close-btn");
+const settingsDrawer = document.getElementById("settings-drawer");
+const menuOverlay = document.getElementById("menu-overlay");
+
+function openMenu() {
+  settingsDrawer.classList.add("open");
+  menuOverlay.classList.add("open");
+  settingsDrawer.setAttribute("aria-hidden", "false");
+  menuOverlay.setAttribute("aria-hidden", "false");
+  menuOpenBtn.setAttribute("aria-expanded", "true");
+}
+
+function closeMenu() {
+  settingsDrawer.classList.remove("open");
+  menuOverlay.classList.remove("open");
+  settingsDrawer.setAttribute("aria-hidden", "true");
+  menuOverlay.setAttribute("aria-hidden", "true");
+  menuOpenBtn.setAttribute("aria-expanded", "false");
+}
+
+menuOpenBtn.addEventListener("click", openMenu);
+menuCloseBtn.addEventListener("click", closeMenu);
+menuOverlay.addEventListener("click", closeMenu);
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && settingsDrawer.classList.contains("open")) {
+    closeMenu();
+  }
+});
+
+// ==========================================
+// 4. 表示設定（時計形式・残り時間ON/OFF）
+// ==========================================
+function applyDisplaySettings() {
+  // 時計表示形式
+  const clockWrapper = document.getElementById("clock-wrapper");
+  clockWrapper.setAttribute("data-clock-mode", settings.clockMode);
+
+  document.querySelectorAll(".seg-btn").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.clockChoice === settings.clockMode);
+  });
+
+  // 現在のコマの残り時間＆進捗バー
+  document.getElementById("toggle-period-remaining").checked = settings.showPeriodRemaining;
+  document.getElementById("remaining-time").classList.toggle("is-hidden", !settings.showPeriodRemaining);
+  document.getElementById("status-progress-track").classList.toggle("is-hidden", !settings.showPeriodRemaining);
+
+  // 全日程終了までの残り時間
+  document.getElementById("toggle-total-remaining").checked = settings.showTotalRemaining;
+  document.getElementById("total-remaining-time").classList.toggle("is-hidden", !settings.showTotalRemaining);
+}
+
+document.querySelectorAll(".seg-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    settings.clockMode = btn.dataset.clockChoice;
+    saveSettings();
+    applyDisplaySettings();
+  });
+});
+
+document.getElementById("toggle-period-remaining").addEventListener("change", (e) => {
+  settings.showPeriodRemaining = e.target.checked;
+  saveSettings();
+  applyDisplaySettings();
+});
+
+document.getElementById("toggle-total-remaining").addEventListener("change", (e) => {
+  settings.showTotalRemaining = e.target.checked;
+  saveSettings();
+  applyDisplaySettings();
+});
+
+// ==========================================
+// 5. 音響エンジン共通コンテキスト（環境音 & 休憩BGM）
 // ==========================================
 let sharedAudioCtx = null;
 let ambientGain = null;
@@ -69,13 +185,11 @@ function initSharedAudioCtx() {
   }
 }
 
-// --- 集中用環境音（Web Audio API シームレスループ＋ローカル環境フォールバック付） ---
-let ambientVolume = 0.4;
-let isAmbientOn = false;
+// --- 集中用環境音 ---
 let ambientBuffer = null;
 let ambientSource = null;
 let currentAmbientUrl = "";
-let fallbackAmbientAudio = null; // file:// でfetch制限がかかる場合用のフォールバック
+let fallbackAmbientAudio = null;
 
 function stopAmbientSource() {
   if (ambientSource) {
@@ -100,7 +214,7 @@ async function loadAmbientSound(url) {
     ambientBuffer = await sharedAudioCtx.decodeAudioData(arrayBuffer);
     currentAmbientUrl = url;
   } catch (e) {
-    // ローカル(file://)で直接開いた場合のフォールバック
+    // ローカル(file://)でのfetch制限用フォールバック
     ambientBuffer = null;
     currentAmbientUrl = url;
     if (!fallbackAmbientAudio) {
@@ -112,7 +226,7 @@ async function loadAmbientSound(url) {
 }
 
 async function startAmbientSound() {
-  if (!isAmbientOn || currentModeState !== "study") return;
+  if (!settings.isAmbientOn || currentModeState !== "study") return;
   initSharedAudioCtx();
 
   const selectedUrl = document.getElementById("ambient-select").value;
@@ -131,12 +245,19 @@ async function startAmbientSound() {
     const now = sharedAudioCtx.currentTime;
     ambientGain.gain.cancelScheduledValues(now);
     ambientGain.gain.setValueAtTime(0, now);
-    ambientGain.gain.linearRampToValueAtTime(ambientVolume, now + 1.0);
+    ambientGain.gain.linearRampToValueAtTime(settings.ambientVolume, now + 1.0);
 
     ambientSource.start(0);
+    document.getElementById("ambient-status-text").textContent = "再生中（授業中）";
   } else if (fallbackAmbientAudio) {
-    fallbackAmbientAudio.volume = ambientVolume;
-    fallbackAmbientAudio.play().catch(() => {});
+    fallbackAmbientAudio.volume = settings.ambientVolume;
+    fallbackAmbientAudio.play()
+      .then(() => {
+        document.getElementById("ambient-status-text").textContent = "再生中（授業中）";
+      })
+      .catch(() => {
+        document.getElementById("ambient-status-text").textContent = "画面クリック後に自動再生";
+      });
   }
 }
 
@@ -158,74 +279,29 @@ function fadeAmbient(targetVol, durationMs) {
   } else if (fallbackAmbientAudio && targetVol === 0) {
     stopAmbientSource();
   }
+  if (targetVol === 0) {
+    document.getElementById("ambient-status-text").textContent = settings.isAmbientOn
+      ? "授業中に自動再生"
+      : "OFF";
+  }
 }
 
-// 環境音UIイベント
-document.getElementById("ambient-toggle").addEventListener("change", (e) => {
-  initSharedAudioCtx();
-  isAmbientOn = e.target.checked;
-  const details = document.getElementById("ambient-details");
-
-  if (isAmbientOn) {
-    details.classList.remove("collapsed");
-    if (currentModeState === "study") {
-      startAmbientSound();
-    }
-  } else {
-    details.classList.add("collapsed");
-    fadeAmbient(0, 500);
-  }
-});
-
-document.getElementById("ambient-select").addEventListener("change", async (e) => {
-  const selectedUrl = e.target.value;
-  if (currentAmbientUrl === selectedUrl) return;
-
-  const wasPlaying = !!ambientSource || (fallbackAmbientAudio && !fallbackAmbientAudio.paused);
-  if (wasPlaying) {
-    fadeAmbient(0, 300);
-    await new Promise((resolve) => setTimeout(resolve, 310));
-  }
-
-  await loadAmbientSound(selectedUrl);
-
-  if (isAmbientOn && currentModeState === "study") {
-    startAmbientSound();
-  }
-});
-
-document.getElementById("ambient-volume-slider").addEventListener("input", (e) => {
-  ambientVolume = parseFloat(e.target.value);
-  document.getElementById("ambient-volume-val").textContent = `${Math.round(ambientVolume * 100)}%`;
-
-  if (ambientGain && sharedAudioCtx) {
-    const now = sharedAudioCtx.currentTime;
-    ambientGain.gain.cancelScheduledValues(now);
-    ambientGain.gain.setValueAtTime(ambientVolume, now);
-  }
-  if (fallbackAmbientAudio) {
-    fallbackAmbientAudio.volume = ambientVolume;
-  }
-});
-
-// --- 休憩用BGM（Lo-fi シャッフル連続再生 & フェードアウト） ---
+// --- 休憩用BGM（Lo-fi シャッフル連続再生） ---
 const BGM_LIST = [
   "Lo-fi/1.mp3", "Lo-fi/2.mp3", "Lo-fi/3.mp3", "Lo-fi/4.mp3",
   "Lo-fi/5.mp3", "Lo-fi/6.mp3", "Lo-fi/7.mp3"
 ];
 let unplayedBgmList = [...BGM_LIST];
-let breakVolume = 0.4;
-let isBreakBgmEnabled = true;
 let bgmStartTimeout = null;
 let fadeInterval = null;
 
 const breakAudio = new Audio();
-breakAudio.volume = breakVolume;
+breakAudio.volume = settings.breakVolume;
 breakAudio.loop = false;
 breakAudio.addEventListener("ended", playRandomBreakBGM);
 
 function playRandomBreakBGM() {
-  if (!isBreakBgmEnabled || currentModeState !== "break") return;
+  if (!settings.isBreakBgmEnabled || currentModeState !== "break") return;
 
   if (unplayedBgmList.length === 0) {
     unplayedBgmList = [...BGM_LIST];
@@ -233,10 +309,15 @@ function playRandomBreakBGM() {
   const randomIndex = Math.floor(Math.random() * unplayedBgmList.length);
   const selectedBgm = unplayedBgmList.splice(randomIndex, 1)[0];
 
-  document.getElementById("break-track-name").textContent = `再生中: ${selectedBgm}`;
-  breakAudio.volume = breakVolume;
+  breakAudio.volume = settings.breakVolume;
   breakAudio.src = selectedBgm;
-  breakAudio.play().catch((e) => console.log("休憩BGM待機中:", e));
+  breakAudio.play()
+    .then(() => {
+      document.getElementById("break-track-name").textContent = `再生中: ${selectedBgm}`;
+    })
+    .catch(() => {
+      document.getElementById("break-track-name").textContent = "画面クリック後に自動再生";
+    });
 }
 
 function fadeOutBGM(durationMs) {
@@ -245,6 +326,10 @@ function fadeOutBGM(durationMs) {
     bgmStartTimeout = null;
   }
   if (fadeInterval) clearInterval(fadeInterval);
+
+  document.getElementById("break-track-name").textContent = settings.isBreakBgmEnabled
+    ? "休憩中にシャッフル再生"
+    : "OFF";
 
   if (breakAudio.paused) {
     breakAudio.currentTime = 0;
@@ -262,35 +347,103 @@ function fadeOutBGM(durationMs) {
       breakAudio.volume = 0;
       breakAudio.pause();
       breakAudio.currentTime = 0;
-      breakAudio.volume = breakVolume;
+      breakAudio.volume = settings.breakVolume;
       clearInterval(fadeInterval);
     }
   }, stepTime);
 }
 
-document.getElementById("break-bgm-toggle").addEventListener("change", (e) => {
-  isBreakBgmEnabled = e.target.checked;
-  const details = document.getElementById("break-bgm-details");
+// サウンド設定のUI初期反映 & イベント
+function applySoundSettingsUI() {
+  document.getElementById("ambient-toggle").checked = settings.isAmbientOn;
+  document.getElementById("ambient-details").classList.toggle("collapsed", !settings.isAmbientOn);
+  document.getElementById("ambient-select").value = settings.ambientUrl;
+  document.getElementById("ambient-volume-slider").value = settings.ambientVolume;
+  document.getElementById("ambient-volume-val").textContent = `${Math.round(settings.ambientVolume * 100)}%`;
+  document.getElementById("ambient-status-text").textContent = settings.isAmbientOn ? "授業中に自動再生" : "OFF";
 
-  if (isBreakBgmEnabled) {
-    details.classList.remove("collapsed");
+  document.getElementById("break-bgm-toggle").checked = settings.isBreakBgmEnabled;
+  document.getElementById("break-bgm-details").classList.toggle("collapsed", !settings.isBreakBgmEnabled);
+  document.getElementById("break-volume-slider").value = settings.breakVolume;
+  document.getElementById("break-volume-val").textContent = `${Math.round(settings.breakVolume * 100)}%`;
+  document.getElementById("break-track-name").textContent = settings.isBreakBgmEnabled ? "休憩中にシャッフル再生" : "OFF";
+}
+
+document.getElementById("ambient-toggle").addEventListener("change", (e) => {
+  initSharedAudioCtx();
+  settings.isAmbientOn = e.target.checked;
+  saveSettings();
+
+  document.getElementById("ambient-details").classList.toggle("collapsed", !settings.isAmbientOn);
+  if (settings.isAmbientOn) {
+    document.getElementById("ambient-status-text").textContent = "授業中に自動再生";
+    if (currentModeState === "study") {
+      startAmbientSound();
+    }
+  } else {
+    fadeAmbient(0, 500);
+  }
+});
+
+document.getElementById("ambient-select").addEventListener("change", async (e) => {
+  const selectedUrl = e.target.value;
+  settings.ambientUrl = selectedUrl;
+  saveSettings();
+
+  if (currentAmbientUrl === selectedUrl) return;
+
+  const wasPlaying = !!ambientSource || (fallbackAmbientAudio && !fallbackAmbientAudio.paused);
+  if (wasPlaying) {
+    fadeAmbient(0, 300);
+    await new Promise((resolve) => setTimeout(resolve, 310));
+  }
+
+  await loadAmbientSound(selectedUrl);
+
+  if (settings.isAmbientOn && currentModeState === "study") {
+    startAmbientSound();
+  }
+});
+
+document.getElementById("ambient-volume-slider").addEventListener("input", (e) => {
+  settings.ambientVolume = parseFloat(e.target.value);
+  saveSettings();
+  document.getElementById("ambient-volume-val").textContent = `${Math.round(settings.ambientVolume * 100)}%`;
+
+  if (ambientGain && sharedAudioCtx) {
+    const now = sharedAudioCtx.currentTime;
+    ambientGain.gain.cancelScheduledValues(now);
+    ambientGain.gain.setValueAtTime(settings.ambientVolume, now);
+  }
+  if (fallbackAmbientAudio) {
+    fallbackAmbientAudio.volume = settings.ambientVolume;
+  }
+});
+
+document.getElementById("break-bgm-toggle").addEventListener("change", (e) => {
+  settings.isBreakBgmEnabled = e.target.checked;
+  saveSettings();
+
+  document.getElementById("break-bgm-details").classList.toggle("collapsed", !settings.isBreakBgmEnabled);
+  if (settings.isBreakBgmEnabled) {
+    document.getElementById("break-track-name").textContent = "休憩中にシャッフル再生";
     if (currentModeState === "break" && breakAudio.paused) {
       playRandomBreakBGM();
     }
   } else {
-    details.classList.add("collapsed");
     fadeOutBGM(500);
   }
 });
 
 document.getElementById("break-volume-slider").addEventListener("input", (e) => {
-  breakVolume = parseFloat(e.target.value);
-  document.getElementById("break-volume-val").textContent = `${Math.round(breakVolume * 100)}%`;
-  breakAudio.volume = breakVolume;
+  settings.breakVolume = parseFloat(e.target.value);
+  saveSettings();
+  document.getElementById("break-volume-val").textContent = `${Math.round(settings.breakVolume * 100)}%`;
+  breakAudio.volume = settings.breakVolume;
 });
 
 // ==========================================
-// 3. 日照時間計算（位置情報不要・日本標準時）
+// 6. 日照時間計算（内部データ専用・非表示）
 // ==========================================
 function getJapanSunTimes(date) {
   const startOfYear = new Date(date.getFullYear(), 0, 0);
@@ -316,18 +469,17 @@ function getJapanSunTimes(date) {
   };
 }
 
-const sunTimes = getJapanSunTimes(new Date());
-document.getElementById("sun-info").textContent =
-  `日の出 ${minutesToTimeStr(sunTimes.sunriseMin)} / 日の入 ${minutesToTimeStr(sunTimes.sunsetMin)}`;
+let lastSunDateKey = new Date().toDateString();
+let sunTimes = getJapanSunTimes(new Date());
 
 // ==========================================
-// 4. アナログ時計の目盛り・数字生成
+// 7. アナログ時計の目盛り・数字生成
 // ==========================================
 function initAnalogClock() {
   const face = document.getElementById("clock-face");
-  // 外径226px - 枠線5px*2 = 内径216px（中心108px, 108px）
-  const center = 108;
-  const numberRadius = 77;
+  // 外径260px - 枠線6px*2 = 内径248px（中心124px, 124px）
+  const center = 124;
+  const numberRadius = 88; // 目盛り（半径108〜118px）と重ならない位置
 
   for (let i = 1; i <= 12; i++) {
     const angle = (i * 30 - 90) * (Math.PI / 180);
@@ -351,7 +503,7 @@ function initAnalogClock() {
 }
 
 // ==========================================
-// 5. 右側・帯グラフ（時間割）の初期描画
+// 8. 右側・帯グラフ（時間割）の初期描画
 // ==========================================
 function initScheduleList() {
   const listEl = document.getElementById("schedule-list");
@@ -377,26 +529,21 @@ function initScheduleList() {
 }
 
 // ==========================================
-// 6. 背景画像の判定と切り替え
+// 9. 背景画像の自動切替（日照連動＋23:00消灯）
 // ==========================================
 function updateBackground(nowMinutes) {
-  const modeSelect = document.getElementById("bg-mode-select").value;
   let targetKey = "day";
 
-  if (modeSelect !== "auto") {
-    targetKey = modeSelect;
+  if (nowMinutes >= 23 * 60 || nowMinutes < 7 * 60) {
+    targetKey = "night-off";
+  } else if (nowMinutes < sunTimes.sunriseMin) {
+    targetKey = "night-on";
+  } else if (nowMinutes < sunTimes.sunsetMin - 45) {
+    targetKey = "day";
+  } else if (nowMinutes < sunTimes.sunsetMin + 20) {
+    targetKey = "evening";
   } else {
-    if (nowMinutes >= 23 * 60 || nowMinutes < 7 * 60) {
-      targetKey = "night-off";
-    } else if (nowMinutes < sunTimes.sunriseMin) {
-      targetKey = "night-on";
-    } else if (nowMinutes < sunTimes.sunsetMin - 45) {
-      targetKey = "day";
-    } else if (nowMinutes < sunTimes.sunsetMin + 20) {
-      targetKey = "evening";
-    } else {
-      targetKey = "night-on";
-    }
+    targetKey = "night-on";
   }
 
   if (targetKey !== currentBgKey) {
@@ -408,7 +555,7 @@ function updateBackground(nowMinutes) {
 }
 
 // ==========================================
-// 7. チャイム＆オーディオ自動ロック解除
+// 10. チャイム＆オーディオ自動ロック解除
 // ==========================================
 function unlockAudioSilently() {
   initSharedAudioCtx();
@@ -428,9 +575,15 @@ function unlockAudioSilently() {
       stateEl.textContent = "🔔 チャイム有効";
       stateEl.classList.add("unlocked");
 
-      // ロック解除時に休憩中かつBGMがまだ鳴っていなければ再生開始
-      if (currentModeState === "break" && isBreakBgmEnabled && breakAudio.paused) {
+      if (currentModeState === "break" && settings.isBreakBgmEnabled && breakAudio.paused) {
         playRandomBreakBGM();
+      } else if (
+        currentModeState === "study" &&
+        settings.isAmbientOn &&
+        !ambientSource &&
+        (!fallbackAmbientAudio || fallbackAmbientAudio.paused)
+      ) {
+        startAmbientSound();
       }
     }).catch(() => {
       audio.volume = 1.0;
@@ -452,58 +605,45 @@ function playChime() {
   });
 }
 
-document.getElementById("bg-mode-select").addEventListener("change", () => {
-  const now = new Date();
-  updateBackground(now.getHours() * 60 + now.getMinutes());
-});
-
 // ==========================================
-// 8. モード切替ハンドラ（環境音 ⇄ 休憩BGM の自動連携）
+// 11. モード切替ハンドラ（環境音 ⇄ 休憩BGM の自動連携）
 // ==========================================
 function handleModeTransition(newMode, isChimeMoment) {
   if (currentModeState === newMode) return;
   const prevMode = currentModeState;
   currentModeState = newMode;
 
-  const breakControlEl = document.getElementById("break-bgm-control");
-
   if (newMode === "study") {
-    // 休憩BGMを閉じ、1.5秒かけてフェードアウト
-    breakControlEl.classList.remove("active");
     fadeOutBGM(1500);
-
-    // 環境音がONならフェードイン開始
-    if (isAmbientOn) {
+    if (settings.isAmbientOn) {
       startAmbientSound();
     }
   } else if (newMode === "break") {
-    // 環境音を0.5秒かけてフェードアウト
     fadeAmbient(0, 500);
-
-    // 休憩BGMコントロールを展開
-    breakControlEl.classList.add("active");
-
-    if (isBreakBgmEnabled) {
+    if (settings.isBreakBgmEnabled) {
       if (bgmStartTimeout) clearTimeout(bgmStartTimeout);
-      // チャイム鳴動の瞬間は4秒待ってからBGM開始（チャイムと被らないようにする）
       const delayMs = (prevMode !== null && isChimeMoment) ? 4000 : 200;
       bgmStartTimeout = setTimeout(() => {
         playRandomBreakBGM();
       }, delayMs);
     }
   } else {
-    // 時間外（登校前・22:50以降）：両方停止
-    breakControlEl.classList.remove("active");
     fadeAmbient(0, 500);
     fadeOutBGM(1500);
   }
 }
 
 // ==========================================
-// 9. 毎秒のメイン更新処理
+// 12. 毎秒のメイン更新処理
 // ==========================================
 function tick() {
   const now = new Date();
+  const dateKey = now.toDateString();
+  if (dateKey !== lastSunDateKey) {
+    lastSunDateKey = dateKey;
+    sunTimes = getJapanSunTimes(now);
+  }
+
   const h = now.getHours();
   const m = now.getMinutes();
   const s = now.getSeconds();
@@ -524,14 +664,14 @@ function tick() {
   document.getElementById("digital-clock").textContent = `${hhmm}:${formatTwoDigits(s)}`;
 
   // チャイム判定
-  const minuteKey = `${now.toDateString()}-${hhmm}`;
+  const minuteKey = `${dateKey}-${hhmm}`;
   const isChimeMoment = (s === 0 && CHIME_TIMES.has(hhmm));
   if (isChimeMoment && lastChimeMinuteKey !== minuteKey) {
     lastChimeMinuteKey = minuteKey;
     playChime();
   }
 
-  // 背景更新
+  // 背景更新（自動のみ）
   updateBackground(nowMinutes);
 
   // スケジュール・帯グラフ・音響モード更新
@@ -545,6 +685,7 @@ function updateScheduleUI(nowTotalSeconds, isChimeMoment) {
   const statusDetail = document.getElementById("current-status-detail");
   const statusProgressFill = document.getElementById("status-progress-fill");
   const remainingEl = document.getElementById("remaining-time");
+  const totalRemainingEl = document.getElementById("total-remaining-time");
 
   let activeItem = null;
   let nextStudyItem = null;
@@ -604,8 +745,6 @@ function updateScheduleUI(nowTotalSeconds, isChimeMoment) {
     const endSec = timeStrToMinutes(activeItem.end) * 60;
     const progress = ((nowTotalSeconds - startSec) / (endSec - startSec)) * 100;
     const diff = endSec - nowTotalSeconds;
-    const remMin = Math.floor(diff / 60);
-    const remSec = diff % 60;
 
     statusProgressFill.style.width = `${progress.toFixed(1)}%`;
 
@@ -621,8 +760,8 @@ function updateScheduleUI(nowTotalSeconds, isChimeMoment) {
       statusLabel.textContent = activeItem.label;
     }
     statusDetail.textContent = `${activeItem.start} 〜 ${activeItem.end}`;
-    remainingEl.textContent = `終了まで 残り ${remMin}分${formatTwoDigits(remSec)}秒`;
-  } else if (nowTotalSeconds >= 8 * 3600 + 30 * 60 && nowTotalSeconds < 22 * 3600 + 50 * 60 && nextStudyItem) {
+    remainingEl.textContent = `終了まで 残り ${formatDurationHMS(diff)}`;
+  } else if (nowTotalSeconds >= DAY_START_SEC && nowTotalSeconds < DAY_END_SEC && nextStudyItem) {
     // 10分休憩中
     handleModeTransition("break", isChimeMoment);
     statusBox.classList.add("is-break");
@@ -631,26 +770,25 @@ function updateScheduleUI(nowTotalSeconds, isChimeMoment) {
     const breakStartSec = nextStartSec - 10 * 60;
     const progress = Math.max(0, Math.min(100, ((nowTotalSeconds - breakStartSec) / 600) * 100));
     const diff = nextStartSec - nowTotalSeconds;
-    const remMin = Math.floor(diff / 60);
-    const remSec = diff % 60;
 
     statusProgressFill.style.width = `${progress.toFixed(1)}%`;
     statusLabel.textContent = "10分休憩中";
     statusDetail.textContent = `次は ${nextStudyItem.label}（${nextStudyItem.start} 開始）`;
-    remainingEl.textContent = `次の授業まで ${remMin}分${formatTwoDigits(remSec)}秒`;
-  } else if (nowTotalSeconds >= 23 * 3600 || nowTotalSeconds < 8 * 3600 + 30 * 60) {
+    remainingEl.textContent = `次の授業まで ${formatDurationHMS(diff)}`;
+  } else if (nowTotalSeconds >= 23 * 3600 || nowTotalSeconds < DAY_START_SEC) {
     handleModeTransition("off", isChimeMoment);
     statusProgressFill.style.width = "0%";
     if (nowTotalSeconds >= 23 * 3600 || nowTotalSeconds < 7 * 3600) {
       statusBadge.textContent = "LIGHTS OUT";
       statusLabel.textContent = "消灯時間（全日程終了）";
       statusDetail.textContent = "23:00 消灯 / 翌 08:30 1限開始";
+      remainingEl.textContent = "本日の全12限は終了しました";
     } else {
       statusBadge.textContent = "MORNING";
       statusLabel.textContent = "登校・朝自習時間";
       statusDetail.textContent = "08:30 から 1限目が開始します";
+      remainingEl.textContent = `1限開始まで 残り ${formatDurationHMS(DAY_START_SEC - nowTotalSeconds)}`;
     }
-    remainingEl.textContent = "本日の12限に備えて待機中";
   } else {
     // 22:50 〜 23:00 の間
     handleModeTransition("off", isChimeMoment);
@@ -659,12 +797,19 @@ function updateScheduleUI(nowTotalSeconds, isChimeMoment) {
     statusDetail.textContent = "23:00 になると教室が消灯します";
     const diff = 23 * 3600 - nowTotalSeconds;
     statusProgressFill.style.width = `${(((600 - diff) / 600) * 100).toFixed(1)}%`;
-    remainingEl.textContent = `消灯まで ${Math.floor(diff / 60)}分${formatTwoDigits(diff % 60)}秒`;
+    remainingEl.textContent = `消灯まで ${formatDurationHMS(diff)}`;
+  }
+
+  // 全12限終了（22:50）までの合計残り時間
+  if (nowTotalSeconds >= DAY_START_SEC && nowTotalSeconds < DAY_END_SEC) {
+    totalRemainingEl.textContent = `全12限終了（22:50）まで 残り ${formatDurationHMS(DAY_END_SEC - nowTotalSeconds)}`;
+  } else {
+    totalRemainingEl.textContent = "";
   }
 }
 
 // ==========================================
-// 10. 画面スリープ防止（Wake Lock API）
+// 13. 画面スリープ防止（Wake Lock API）
 // ==========================================
 let wakeLock = null;
 async function requestWakeLock() {
@@ -686,5 +831,7 @@ requestWakeLock();
 // 初期化実行
 initAnalogClock();
 initScheduleList();
+applyDisplaySettings();
+applySoundSettingsUI();
 tick();
 setInterval(tick, 1000);

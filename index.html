@@ -13,21 +13,136 @@
   <div id="bg-layer" class="bg-layer"></div>
   <div class="bg-overlay"></div>
 
+  <!-- メニュー用オーバーレイ -->
+  <div id="menu-overlay" class="menu-overlay" aria-hidden="true"></div>
+
+  <!-- ハンバーガーメニュー ドロワー -->
+  <nav id="settings-drawer" class="settings-drawer" aria-label="設定メニュー" aria-hidden="true">
+    <div class="drawer-header">
+      <div class="drawer-title">設定・サウンド</div>
+      <button type="button" id="menu-close-btn" class="icon-btn" aria-label="メニューを閉じる">×</button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- 表示設定セクション -->
+      <div class="drawer-section">
+        <div class="section-heading">表示設定</div>
+
+        <div class="control-group">
+          <div class="control-label-sm">時計の表示形式</div>
+          <div class="segmented-control" role="radiogroup" aria-label="時計の表示形式">
+            <button type="button" class="seg-btn" data-clock-choice="both">両方</button>
+            <button type="button" class="seg-btn" data-clock-choice="analog">アナログ</button>
+            <button type="button" class="seg-btn" data-clock-choice="digital">デジタル</button>
+          </div>
+        </div>
+
+        <div class="control-group switch-row-group">
+          <div class="control-header no-margin">
+            <div class="control-text">
+              <span>現在のコマの残り時間</span>
+              <small>授業・休憩の終了までと進捗バー</small>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-period-remaining" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="control-group switch-row-group">
+          <div class="control-header no-margin">
+            <div class="control-text">
+              <span>全日程終了までの残り時間</span>
+              <small>12限終了（22:50）までの合計時間</small>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-total-remaining" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- サウンド設定セクション -->
+      <div class="drawer-section">
+        <div class="section-heading">サウンド設定</div>
+
+        <!-- 集中用環境音 -->
+        <div class="control-group">
+          <div class="control-header">
+            <div class="control-text">
+              <span>🌿 集中用環境音</span>
+              <small id="ambient-status-text">授業中に自動再生</small>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="ambient-toggle">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="control-details collapsed" id="ambient-details">
+            <select id="ambient-select">
+              <option value="BGM/takibi.mp3">焚火</option>
+              <option value="BGM/ame.mp3">雨</option>
+              <option value="BGM/seseragi.mp3">せせらぎ</option>
+              <option value="BGM/sazanami.mp3">さざ波</option>
+            </select>
+            <div class="volume-label">
+              <span>音量</span>
+              <span id="ambient-volume-val">40%</span>
+            </div>
+            <input type="range" id="ambient-volume-slider" min="0" max="1" step="0.01" value="0.4">
+          </div>
+        </div>
+
+        <!-- 休憩BGM（Lo-fi） -->
+        <div class="control-group">
+          <div class="control-header">
+            <div class="control-text">
+              <span>🎵 休憩BGM（Lo-fi）</span>
+              <small id="break-track-name">休憩中にシャッフル再生</small>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="break-bgm-toggle" checked>
+              <span class="slider break-slider"></span>
+            </label>
+          </div>
+          <div class="control-details" id="break-bgm-details">
+            <div class="volume-label">
+              <span>音量</span>
+              <span id="break-volume-val">40%</span>
+            </div>
+            <input type="range" id="break-volume-slider" min="0" max="1" step="0.01" value="0.4">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="drawer-footer">
+      <div class="drawer-status-row">
+        <span class="chime-state" id="chime-state">🔔 チャイム自動連動</span>
+        <span class="auto-bg-note">背景：日照自動連動</span>
+      </div>
+    </div>
+  </nav>
+
   <div class="app-container">
-    <!-- 左側：ヘッダー・統合時計＆サウンドパネル・フッター -->
+    <!-- 左側：ヘッダー・時計＆ステータスパネル・フッター -->
     <main class="left-panel">
       <header class="site-header">
+        <button type="button" id="menu-open-btn" class="hamburger-btn" aria-label="メニューを開く" aria-controls="settings-drawer" aria-expanded="false">
+          <span></span>
+          <span></span>
+          <span></span>
+        </button>
         <div class="oni-badge">鬼</div>
-        <div class="header-text">
-          <h1 class="site-title">鬼の12限授業</h1>
-          <p id="sun-info" class="sun-info">日の出 --:-- / 日の入 --:--</p>
-        </div>
+        <h1 class="site-title">鬼の12限授業</h1>
       </header>
 
-      <!-- 時計＋現在ステータス＋サウンドコントロール統合カード -->
+      <!-- 時計＋現在ステータス統合カード -->
       <section class="main-dashboard">
-        <div class="clock-wrapper">
-          <div class="analog-clock">
+        <div class="clock-wrapper" id="clock-wrapper" data-clock-mode="both">
+          <div class="analog-clock" id="analog-clock">
             <div class="clock-face" id="clock-face">
               <!-- 目盛りと数字はJSで生成 -->
               <div class="hand hour-hand" id="hour-hand"></div>
@@ -43,76 +158,19 @@
           <div class="status-badge" id="status-badge">STANDBY</div>
           <div class="status-label" id="current-status-label">待機中</div>
           <div class="status-detail" id="current-status-detail">--:-- 〜 --:--</div>
-          <div class="status-progress-track">
+          <div class="status-progress-track" id="status-progress-track">
             <div class="status-progress-fill" id="status-progress-fill"></div>
           </div>
           <div class="remaining-time" id="remaining-time">残り --分--秒</div>
-        </div>
-
-        <!-- サウンドコントロール領域 -->
-        <div class="audio-controls">
-          <!-- 授業中：集中用環境音 -->
-          <div class="control-group" id="ambient-control">
-            <div class="control-header">
-              <span>🌿 集中用環境音</span>
-              <label class="switch">
-                <input type="checkbox" id="ambient-toggle">
-                <span class="slider"></span>
-              </label>
-            </div>
-            <div class="control-details collapsed" id="ambient-details">
-              <select id="ambient-select">
-                <option value="BGM/takibi.mp3">焚火</option>
-                <option value="BGM/ame.mp3">雨</option>
-                <option value="BGM/seseragi.mp3">せせらぎ</option>
-                <option value="BGM/sazanami.mp3">さざ波</option>
-              </select>
-              <div class="volume-label">
-                <span>音量</span>
-                <span id="ambient-volume-val">40%</span>
-              </div>
-              <input type="range" id="ambient-volume-slider" min="0" max="1" step="0.01" value="0.4">
-            </div>
-          </div>
-
-          <!-- 休憩中：Lo-fi BGM（休憩時間になると自動で展開＆再生） -->
-          <div class="control-group" id="break-bgm-control">
-            <div class="control-header">
-              <span>🎵 休憩BGM（Lo-fi）</span>
-              <label class="switch">
-                <input type="checkbox" id="break-bgm-toggle" checked>
-                <span class="slider break-slider"></span>
-              </label>
-            </div>
-            <div class="control-details" id="break-bgm-details">
-              <div class="volume-label">
-                <span id="break-track-name">自動シャッフル再生</span>
-                <span id="break-volume-val">40%</span>
-              </div>
-              <input type="range" id="break-volume-slider" min="0" max="1" step="0.01" value="0.4">
-            </div>
-          </div>
+          <div class="total-remaining-time" id="total-remaining-time"></div>
         </div>
       </section>
 
-      <!-- フッター（OtoLogicクレジット & 背景切替） -->
+      <!-- フッター（OtoLogicクレジットのみ） -->
       <footer class="site-footer">
-        <div class="footer-left">
-          <span class="credit">
-            効果音：<a href="https://otologic.jp/" target="_blank" rel="noopener noreferrer">OtoLogic</a> (CC BY 4.0)
-          </span>
-          <span class="chime-state" id="chime-state">🔔 チャイム自動連動</span>
-        </div>
-        <div class="bg-debug">
-          <label for="bg-mode-select">背景:</label>
-          <select id="bg-mode-select">
-            <option value="auto">自動（日照連動）</option>
-            <option value="day">日中</option>
-            <option value="evening">夕方</option>
-            <option value="night-on">夜・照明ON</option>
-            <option value="night-off">夜・照明OFF</option>
-          </select>
-        </div>
+        <span class="credit">
+          効果音：<a href="https://otologic.jp/" target="_blank" rel="noopener noreferrer">OtoLogic</a> (CC BY 4.0)
+        </span>
       </footer>
     </main>
 
