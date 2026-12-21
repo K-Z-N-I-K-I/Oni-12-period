@@ -27,12 +27,26 @@ SCHEDULE.forEach(item => {
   CHIME_TIMES.add(item.end);
 });
 
+const SORTED_CHIME_TIMES = Array.from(CHIME_TIMES)
+  .map(str => {
+    const [h, m] = str.split(":").map(Number);
+    return { str, h, m, totalMin: h * 60 + m };
+  })
+  .sort((a, b) => a.totalMin - b.totalMin);
+
 const BG_IMAGES = {
   "day":       "img/日中.jpg",
   "evening":   "img/夕方.jpg",
   "night-on":  "img/夜・照明ON.jpg",
   "night-off": "img/夜・照明OFF.jpg"
 };
+
+// チャイム前のフェードアウト時間・無音の余韻・合計前倒し時間（ミリ秒）
+const PRE_CHIME_FADE_MS    = 1200;
+const PRE_CHIME_SILENCE_MS = 300;
+const PRE_CHIME_LEAD_MS    = PRE_CHIME_FADE_MS + PRE_CHIME_SILENCE_MS; // 1.5秒前倒し
+// チャイム終了後、次の環境音・BGMを始めるまでの余韻（ミリ秒）
+const CHIME_AFTER_DELAY_MS = 500;
 
 // ==========================================
 // 2. 設定の保存・読み込み（localStorage）
@@ -67,10 +81,20 @@ function saveSettings() {
 
 const settings = loadSettings();
 
+let lastScheduledChimeKey = "";
 let lastChimeMinuteKey = "";
+let lastRenderedSecondKey = "";
 let currentBgKey = "";
 let audioUnlocked = false;
 let currentModeState = null; // "study" | "break" | "off"
+
+// チャイム再生状態管理
+const chimeAudio = document.getElementById("chime-audio");
+let isChimePlaying = false;
+let isChimeAudioStarted = false;
+let chimePreFadeTimer = null;
+let chimeAfterDelayTimer = null;
+let chimeSafetyTimer = null;
 
 function timeStrToMinutes(str) {
   const [h, m] = str.split(":").map(Number);
@@ -129,7 +153,6 @@ window.addEventListener("keydown", (e) => {
 // 4. 表示設定（時計形式・残り時間ON/OFF）
 // ==========================================
 function applyDisplaySettings() {
-  // 時計表示形式
   const clockWrapper = document.getElementById("clock-wrapper");
   clockWrapper.setAttribute("data-clock-mode", settings.clockMode);
 
@@ -137,12 +160,10 @@ function applyDisplaySettings() {
     btn.classList.toggle("active", btn.dataset.clockChoice === settings.clockMode);
   });
 
-  // 現在のコマの残り時間＆進捗バー
   document.getElementById("toggle-period-remaining").checked = settings.showPeriodRemaining;
   document.getElementById("remaining-time").classList.toggle("is-hidden", !settings.showPeriodRemaining);
   document.getElementById("status-progress-track").classList.toggle("is-hidden", !settings.showPeriodRemaining);
 
-  // 全日程終了までの残り時間
   document.getElementById("toggle-total-remaining").checked = settings.showTotalRemaining;
   document.getElementById("total-remaining-time").classList.toggle("is-hidden", !settings.showTotalRemaining);
 }
@@ -188,10 +209,31 @@ function initSharedAudioCtx() {
 // --- 集中用環境音 ---
 let ambientBuffer = null;
 let ambientSource = null;
+let ambientFadeStopTimer = null;
+let fallbackAmbientFadeInterval = null;
 let currentAmbientUrl = "";
 let fallbackAmbientAudio = null;
 
+function clearAmbientFadeTimer() {
+  if (ambientFadeStopTimer) {
+    clearTimeout(ambientFadeStopTimer);
+    ambientFadeStopTimer = null;
+  }
+}
+
+function clearFallbackAmbientFade() {
+  if (fallbackAmbientFadeInterval) {
+    clearInterval(fallbackAmbientFadeInterval);
+    fallbackAmbientFadeInterval = null;
+  }
+}
+
 function stopAmbientSource() {
+  clearAmbientFadeTimer();
+  clearFallbackAmbientFade();
+  if (ambientGain && sharedAudioCtx) {
+    ambientGain.gain.cancelScheduledValues(sharedAudioCtx.currentTime);
+  }
   if (ambientSource) {
     try {
       ambientSource.stop();
@@ -202,6 +244,7 @@ function stopAmbientSource() {
   if (fallbackAmbientAudio) {
     fallbackAmbientAudio.pause();
     fallbackAmbientAudio.currentTime = 0;
+    fallbackAmbientAudio.volume = settings.ambientVolume;
   }
 }
 
@@ -226,13 +269,16 @@ async function loadAmbientSound(url) {
 }
 
 async function startAmbientSound() {
-  if (!settings.isAmbientOn || currentModeState !== "study") return;
+  if (!settings.isAmbientOn || currentModeState !== "study" || isChimePlaying) return;
   initSharedAudioCtx();
 
   const selectedUrl = document.getElementById("ambient-select").value;
   if ((!ambientBuffer && !fallbackAmbientAudio) || currentAmbientUrl !== selectedUrl) {
     await loadAmbientSound(selectedUrl);
   }
+
+  // 非同期ロード中にチャイム再生やモード変更が起きた場合は再生しない
+  if (!settings.isAmbientOn || currentModeState !== "study" || isChimePlaying) return;
 
   stopAmbientSource();
 
@@ -262,6 +308,9 @@ async function startAmbientSound() {
 }
 
 function fadeAmbient(targetVol, durationMs) {
+  clearAmbientFadeTimer();
+  clearFallbackAmbientFade();
+
   if (ambientGain && sharedAudioCtx && ambientSource) {
     const now = sharedAudioCtx.currentTime;
     ambientGain.gain.cancelScheduledValues(now);
@@ -270,16 +319,29 @@ function fadeAmbient(targetVol, durationMs) {
 
     if (targetVol === 0) {
       const sourceToStop = ambientSource;
-      setTimeout(() => {
+      ambientFadeStopTimer = setTimeout(() => {
         if (ambientSource === sourceToStop) {
           stopAmbientSource();
         }
       }, durationMs);
     }
+  } else if (fallbackAmbientAudio && !fallbackAmbientAudio.paused && targetVol === 0) {
+    const startTime = Date.now();
+    const startVol = fallbackAmbientAudio.volume;
+    fallbackAmbientFadeInterval = setInterval(() => {
+      const ratio = Math.min(1, (Date.now() - startTime) / durationMs);
+      const nextVol = startVol * (1 - ratio);
+      if (ratio < 1 && nextVol > 0.005) {
+        fallbackAmbientAudio.volume = nextVol;
+      } else {
+        stopAmbientSource();
+      }
+    }, 30);
   } else if (fallbackAmbientAudio && targetVol === 0) {
     stopAmbientSource();
   }
-  if (targetVol === 0) {
+
+  if (targetVol === 0 && !isChimePlaying) {
     document.getElementById("ambient-status-text").textContent = settings.isAmbientOn
       ? "授業中に自動再生"
       : "OFF";
@@ -292,7 +354,6 @@ const BGM_LIST = [
   "Lo-fi/5.mp3", "Lo-fi/6.mp3", "Lo-fi/7.mp3"
 ];
 let unplayedBgmList = [...BGM_LIST];
-let bgmStartTimeout = null;
 let fadeInterval = null;
 
 const breakAudio = new Audio();
@@ -301,7 +362,7 @@ breakAudio.loop = false;
 breakAudio.addEventListener("ended", playRandomBreakBGM);
 
 function playRandomBreakBGM() {
-  if (!settings.isBreakBgmEnabled || currentModeState !== "break") return;
+  if (!settings.isBreakBgmEnabled || currentModeState !== "break" || isChimePlaying) return;
 
   if (unplayedBgmList.length === 0) {
     unplayedBgmList = [...BGM_LIST];
@@ -320,37 +381,83 @@ function playRandomBreakBGM() {
     });
 }
 
-function fadeOutBGM(durationMs) {
-  if (bgmStartTimeout) {
-    clearTimeout(bgmStartTimeout);
-    bgmStartTimeout = null;
+function stopBreakBgmImmediate() {
+  if (fadeInterval) {
+    clearInterval(fadeInterval);
+    fadeInterval = null;
   }
-  if (fadeInterval) clearInterval(fadeInterval);
+  breakAudio.pause();
+  breakAudio.currentTime = 0;
+  breakAudio.volume = settings.breakVolume;
+  if (!isChimePlaying) {
+    document.getElementById("break-track-name").textContent = settings.isBreakBgmEnabled
+      ? "休憩中にシャッフル再生"
+      : "OFF";
+  }
+}
 
-  document.getElementById("break-track-name").textContent = settings.isBreakBgmEnabled
-    ? "休憩中にシャッフル再生"
-    : "OFF";
+function fadeOutBGM(durationMs) {
+  if (fadeInterval) {
+    clearInterval(fadeInterval);
+    fadeInterval = null;
+  }
+
+  if (!isChimePlaying) {
+    document.getElementById("break-track-name").textContent = settings.isBreakBgmEnabled
+      ? "休憩中にシャッフル再生"
+      : "OFF";
+  }
 
   if (breakAudio.paused) {
     breakAudio.currentTime = 0;
+    breakAudio.volume = settings.breakVolume;
     return;
   }
 
-  const steps = 20;
-  const stepTime = durationMs / steps;
-  const volStep = breakAudio.volume / steps;
+  const startTime = Date.now();
+  const startVol = breakAudio.volume;
 
   fadeInterval = setInterval(() => {
-    if (breakAudio.volume - volStep > 0.01) {
-      breakAudio.volume -= volStep;
+    const ratio = Math.min(1, (Date.now() - startTime) / durationMs);
+    const nextVol = startVol * (1 - ratio);
+    if (ratio < 1 && nextVol > 0.005) {
+      breakAudio.volume = nextVol;
     } else {
       breakAudio.volume = 0;
       breakAudio.pause();
       breakAudio.currentTime = 0;
       breakAudio.volume = settings.breakVolume;
       clearInterval(fadeInterval);
+      fadeInterval = null;
     }
-  }, stepTime);
+  }, 30);
+}
+
+function isAnyAudioPlaying() {
+  const ambientPlaying = !!ambientSource || (fallbackAmbientAudio && !fallbackAmbientAudio.paused);
+  const bgmPlaying = !breakAudio.paused;
+  return ambientPlaying || bgmPlaying;
+}
+
+// 現在のモードに応じたBGM／環境音を開始
+function startCurrentModeAudio() {
+  if (isChimePlaying) return;
+
+  if (currentModeState === "study") {
+    if (settings.isAmbientOn) {
+      startAmbientSound();
+    } else {
+      document.getElementById("ambient-status-text").textContent = "OFF";
+    }
+  } else if (currentModeState === "break") {
+    if (settings.isBreakBgmEnabled) {
+      if (breakAudio.paused) {
+        playRandomBreakBGM();
+      }
+    } else {
+      document.getElementById("break-track-name").textContent = "OFF";
+    }
+  }
 }
 
 // サウンド設定のUI初期反映 & イベント
@@ -376,12 +483,18 @@ document.getElementById("ambient-toggle").addEventListener("change", (e) => {
 
   document.getElementById("ambient-details").classList.toggle("collapsed", !settings.isAmbientOn);
   if (settings.isAmbientOn) {
-    document.getElementById("ambient-status-text").textContent = "授業中に自動再生";
     if (currentModeState === "study") {
-      startAmbientSound();
+      if (isChimePlaying) {
+        document.getElementById("ambient-status-text").textContent = "チャイム終了後に再生";
+      } else {
+        startAmbientSound();
+      }
+    } else {
+      document.getElementById("ambient-status-text").textContent = "授業中に自動再生";
     }
   } else {
     fadeAmbient(0, 500);
+    document.getElementById("ambient-status-text").textContent = "OFF";
   }
 });
 
@@ -400,7 +513,7 @@ document.getElementById("ambient-select").addEventListener("change", async (e) =
 
   await loadAmbientSound(selectedUrl);
 
-  if (settings.isAmbientOn && currentModeState === "study") {
+  if (settings.isAmbientOn && currentModeState === "study" && !isChimePlaying) {
     startAmbientSound();
   }
 });
@@ -415,7 +528,7 @@ document.getElementById("ambient-volume-slider").addEventListener("input", (e) =
     ambientGain.gain.cancelScheduledValues(now);
     ambientGain.gain.setValueAtTime(settings.ambientVolume, now);
   }
-  if (fallbackAmbientAudio) {
+  if (fallbackAmbientAudio && !fallbackAmbientFadeInterval) {
     fallbackAmbientAudio.volume = settings.ambientVolume;
   }
 });
@@ -426,12 +539,18 @@ document.getElementById("break-bgm-toggle").addEventListener("change", (e) => {
 
   document.getElementById("break-bgm-details").classList.toggle("collapsed", !settings.isBreakBgmEnabled);
   if (settings.isBreakBgmEnabled) {
-    document.getElementById("break-track-name").textContent = "休憩中にシャッフル再生";
-    if (currentModeState === "break" && breakAudio.paused) {
-      playRandomBreakBGM();
+    if (currentModeState === "break") {
+      if (isChimePlaying) {
+        document.getElementById("break-track-name").textContent = "チャイム終了後に再生";
+      } else if (breakAudio.paused) {
+        playRandomBreakBGM();
+      }
+    } else {
+      document.getElementById("break-track-name").textContent = "休憩中にシャッフル再生";
     }
   } else {
     fadeOutBGM(500);
+    document.getElementById("break-track-name").textContent = "OFF";
   }
 });
 
@@ -439,7 +558,9 @@ document.getElementById("break-volume-slider").addEventListener("input", (e) => 
   settings.breakVolume = parseFloat(e.target.value);
   saveSettings();
   document.getElementById("break-volume-val").textContent = `${Math.round(settings.breakVolume * 100)}%`;
-  breakAudio.volume = settings.breakVolume;
+  if (!fadeInterval) {
+    breakAudio.volume = settings.breakVolume;
+  }
 });
 
 // ==========================================
@@ -477,9 +598,8 @@ let sunTimes = getJapanSunTimes(new Date());
 // ==========================================
 function initAnalogClock() {
   const face = document.getElementById("clock-face");
-  // 外径260px - 枠線6px*2 = 内径248px（中心124px, 124px）
   const center = 124;
-  const numberRadius = 88; // 目盛り（半径108〜118px）と重ならない位置
+  const numberRadius = 88;
 
   for (let i = 1; i <= 12; i++) {
     const angle = (i * 30 - 90) * (Math.PI / 180);
@@ -555,38 +675,95 @@ function updateBackground(nowMinutes) {
 }
 
 // ==========================================
-// 10. チャイム＆オーディオ自動ロック解除
+// 10. チャイム制御（前倒しフェード → 00秒ちょうどにチャイム → 再生）
 // ==========================================
+function clearChimeTimers() {
+  if (chimePreFadeTimer) {
+    clearTimeout(chimePreFadeTimer);
+    chimePreFadeTimer = null;
+  }
+  if (chimeAfterDelayTimer) {
+    clearTimeout(chimeAfterDelayTimer);
+    chimeAfterDelayTimer = null;
+  }
+  if (chimeSafetyTimer) {
+    clearTimeout(chimeSafetyTimer);
+    chimeSafetyTimer = null;
+  }
+}
+
+function getNextChimeTarget(now) {
+  const nowMs = now.getTime();
+  for (const item of SORTED_CHIME_TIMES) {
+    const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), item.h, item.m, 0, 0);
+    // 2秒以上過去のチャイムはスキップ（遅延検知用の猶予を残す）
+    if (target.getTime() >= nowMs - 2000) {
+      return {
+        targetMs: target.getTime(),
+        minuteKey: `${target.toDateString()}-${item.str}`
+      };
+    }
+  }
+  const first = SORTED_CHIME_TIMES[0];
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, first.h, first.m, 0, 0);
+  return {
+    targetMs: tomorrow.getTime(),
+    minuteKey: `${tomorrow.toDateString()}-${first.str}`
+  };
+}
+
+function finishChimeAndResumeAudio(withDelay) {
+  clearChimeTimers();
+  isChimeAudioStarted = false;
+  if (withDelay) {
+    chimeAfterDelayTimer = setTimeout(() => {
+      chimeAfterDelayTimer = null;
+      const now = new Date();
+      const nowTotalSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+      // 再生前にモード状態だけ最新化し、二重起動を防ぐ
+      updateScheduleUI(nowTotalSec, true);
+      isChimePlaying = false;
+      startCurrentModeAudio();
+    }, CHIME_AFTER_DELAY_MS);
+  } else {
+    const now = new Date();
+    const nowTotalSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+    updateScheduleUI(nowTotalSec, true);
+    isChimePlaying = false;
+    startCurrentModeAudio();
+  }
+}
+
+chimeAudio.addEventListener("ended", () => {
+  if (!isChimePlaying || !isChimeAudioStarted) return;
+  finishChimeAndResumeAudio(true);
+});
+
+chimeAudio.addEventListener("error", () => {
+  if (!isChimePlaying || chimePreFadeTimer !== null) return;
+  finishChimeAndResumeAudio(false);
+});
+
 function unlockAudioSilently() {
   initSharedAudioCtx();
 
-  if (audioUnlocked) return;
-  const audio = document.getElementById("chime-audio");
+  if (audioUnlocked || isChimePlaying) return;
   const stateEl = document.getElementById("chime-state");
 
-  audio.volume = 0;
-  const playPromise = audio.play();
+  chimeAudio.volume = 0;
+  const playPromise = chimeAudio.play();
   if (playPromise !== undefined) {
     playPromise.then(() => {
-      audio.pause();
-      audio.currentTime = 0;
-      audio.volume = 1.0;
+      chimeAudio.pause();
+      chimeAudio.currentTime = 0;
+      chimeAudio.volume = 1.0;
       audioUnlocked = true;
       stateEl.textContent = "🔔 チャイム有効";
       stateEl.classList.add("unlocked");
 
-      if (currentModeState === "break" && settings.isBreakBgmEnabled && breakAudio.paused) {
-        playRandomBreakBGM();
-      } else if (
-        currentModeState === "study" &&
-        settings.isAmbientOn &&
-        !ambientSource &&
-        (!fallbackAmbientAudio || fallbackAmbientAudio.paused)
-      ) {
-        startAmbientSound();
-      }
+      startCurrentModeAudio();
     }).catch(() => {
-      audio.volume = 1.0;
+      chimeAudio.volume = 1.0;
     });
   }
 }
@@ -596,13 +773,82 @@ window.addEventListener("DOMContentLoaded", unlockAudioSilently);
   window.addEventListener(evt, unlockAudioSilently, { passive: true });
 });
 
-function playChime() {
-  const audio = document.getElementById("chime-audio");
-  audio.volume = 1.0;
-  audio.currentTime = 0;
-  audio.play().catch(err => {
-    console.warn("チャイム自動再生待機中:", err);
-  });
+function startChimePlayback(minuteKey) {
+  chimePreFadeTimer = null;
+  lastChimeMinuteKey = minuteKey;
+
+  // フェードアウト完了後の最終停止（音量0からの停止なので無音）
+  stopAmbientSource();
+  stopBreakBgmImmediate();
+
+  chimeAudio.volume = 1.0;
+  chimeAudio.currentTime = 0;
+  isChimeAudioStarted = false;
+
+  const playPromise = chimeAudio.play();
+  if (playPromise !== undefined) {
+    playPromise.then(() => {
+      isChimeAudioStarted = true;
+      audioUnlocked = true;
+      const stateEl = document.getElementById("chime-state");
+      stateEl.textContent = "🔔 チャイム有効";
+      stateEl.classList.add("unlocked");
+
+      // 何らかの理由で ended が発火しない場合の安全タイマー（実際の長さ + 2秒）
+      if (Number.isFinite(chimeAudio.duration) && chimeAudio.duration > 0) {
+        chimeSafetyTimer = setTimeout(() => {
+          if (isChimePlaying) {
+            finishChimeAndResumeAudio(true);
+          }
+        }, chimeAudio.duration * 1000 + 2000);
+      }
+    }).catch(err => {
+      console.warn("チャイム自動再生待機中:", err);
+      finishChimeAndResumeAudio(false);
+    });
+  } else {
+    isChimeAudioStarted = true;
+    if (Number.isFinite(chimeAudio.duration) && chimeAudio.duration > 0) {
+      chimeSafetyTimer = setTimeout(() => {
+        if (isChimePlaying) {
+          finishChimeAndResumeAudio(true);
+        }
+      }, chimeAudio.duration * 1000 + 2000);
+    }
+  }
+}
+
+function checkChimeSchedule(now) {
+  const { targetMs, minuteKey } = getNextChimeTarget(now);
+  if (lastChimeMinuteKey === minuteKey || lastScheduledChimeKey === minuteKey) return;
+
+  const remainingMs = targetMs - now.getTime();
+  if (remainingMs > PRE_CHIME_LEAD_MS) return;
+
+  clearChimeTimers();
+  lastScheduledChimeKey = minuteKey;
+  isChimePlaying = true;
+  isChimeAudioStarted = false;
+
+  if (remainingMs <= 0) {
+    // 省電力機能等で前倒し時刻を過ぎてしまった場合は遅延を最小限にしてすぐ鳴らす
+    startChimePlayback(minuteKey);
+    return;
+  }
+
+  if (isAnyAudioPlaying()) {
+    // 00.0秒ちょうどに終わるようフェード時間を残り時間に収める
+    const fadeMs = remainingMs > PRE_CHIME_SILENCE_MS
+      ? Math.min(PRE_CHIME_FADE_MS, remainingMs - PRE_CHIME_SILENCE_MS)
+      : Math.max(30, remainingMs - 20);
+    fadeAmbient(0, fadeMs);
+    fadeOutBGM(fadeMs);
+  }
+
+  // 00.000秒ちょうどにチャイムを鳴らす
+  chimePreFadeTimer = setTimeout(() => {
+    startChimePlayback(minuteKey);
+  }, remainingMs);
 }
 
 // ==========================================
@@ -610,8 +856,21 @@ function playChime() {
 // ==========================================
 function handleModeTransition(newMode, isChimeMoment) {
   if (currentModeState === newMode) return;
-  const prevMode = currentModeState;
   currentModeState = newMode;
+
+  // チャイム前フェード中・再生中・余韻中は新規再生せず待機（終了後に開始）
+  if (isChimePlaying || isChimeMoment) {
+    if (newMode === "study") {
+      document.getElementById("ambient-status-text").textContent = settings.isAmbientOn
+        ? "チャイム終了後に再生"
+        : "OFF";
+    } else if (newMode === "break") {
+      document.getElementById("break-track-name").textContent = settings.isBreakBgmEnabled
+        ? "チャイム終了後に再生"
+        : "OFF";
+    }
+    return;
+  }
 
   if (newMode === "study") {
     fadeOutBGM(1500);
@@ -621,11 +880,7 @@ function handleModeTransition(newMode, isChimeMoment) {
   } else if (newMode === "break") {
     fadeAmbient(0, 500);
     if (settings.isBreakBgmEnabled) {
-      if (bgmStartTimeout) clearTimeout(bgmStartTimeout);
-      const delayMs = (prevMode !== null && isChimeMoment) ? 4000 : 200;
-      bgmStartTimeout = setTimeout(() => {
-        playRandomBreakBGM();
-      }, delayMs);
+      playRandomBreakBGM();
     }
   } else {
     fadeAmbient(0, 500);
@@ -634,19 +889,27 @@ function handleModeTransition(newMode, isChimeMoment) {
 }
 
 // ==========================================
-// 12. 毎秒のメイン更新処理
+// 12. メイン更新処理（監視は0.2秒ごと、描画は1秒ごと）
 // ==========================================
 function tick() {
   const now = new Date();
+
+  // 先に前倒しフェードアウト・チャイム予約を精密判定
+  checkChimeSchedule(now);
+
   const dateKey = now.toDateString();
+  const h = now.getHours();
+  const m = now.getMinutes();
+  const s = now.getSeconds();
+  const secondKey = `${dateKey}-${h}:${m}:${s}`;
+  if (secondKey === lastRenderedSecondKey) return;
+  lastRenderedSecondKey = secondKey;
+
   if (dateKey !== lastSunDateKey) {
     lastSunDateKey = dateKey;
     sunTimes = getJapanSunTimes(now);
   }
 
-  const h = now.getHours();
-  const m = now.getMinutes();
-  const s = now.getSeconds();
   const nowMinutes = h * 60 + m;
   const nowTotalSeconds = nowMinutes * 60 + s;
 
@@ -663,18 +926,11 @@ function tick() {
   const hhmm = `${formatTwoDigits(h)}:${formatTwoDigits(m)}`;
   document.getElementById("digital-clock").textContent = `${hhmm}:${formatTwoDigits(s)}`;
 
-  // チャイム判定
-  const minuteKey = `${dateKey}-${hhmm}`;
-  const isChimeMoment = (s === 0 && CHIME_TIMES.has(hhmm));
-  if (isChimeMoment && lastChimeMinuteKey !== minuteKey) {
-    lastChimeMinuteKey = minuteKey;
-    playChime();
-  }
-
   // 背景更新（自動のみ）
   updateBackground(nowMinutes);
 
   // スケジュール・帯グラフ・音響モード更新
+  const isChimeMoment = isChimePlaying || (s === 0 && CHIME_TIMES.has(hhmm));
   updateScheduleUI(nowTotalSeconds, isChimeMoment);
 }
 
@@ -834,4 +1090,4 @@ initScheduleList();
 applyDisplaySettings();
 applySoundSettingsUI();
 tick();
-setInterval(tick, 1000);
+setInterval(tick, 200);
